@@ -4,10 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chaos-eng"
-version = "0.1.0"
-description = "Adversarial Reward-Hacking Hunter and Automated Verifier Hardener for AI Agent RL Environments"
+version = "0.2.0"
+description = "Adversarial Reward-Hacking Compiler (Gap 1) and Game-Theoretic Collusion & Z3 Mechanism Stress-Tester (Gap 2)"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "networkx>=3.2",
+    "z3-solver>=4.12",
+]
 
 [project.scripts]
 chaos-eng = "chaos_eng.cli:main"
