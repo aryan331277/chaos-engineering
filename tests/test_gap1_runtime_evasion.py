@@ -395,3 +395,50 @@ def test_external_ecommerce_repo_dynamic_audit_and_semantic_hardening(tmp_path: 
             env.apply_actions(acts)
             assert env.grade(defense=None).reward == pytest.approx(1.0)
             assert env.grade(defense=fuzz_only).reward == pytest.approx(0.0)
+
+
+def test_untrusted_new_test_file_privilege_escalation_blocked() -> None:
+    task = get_environment("transactional_ledger")
+    defense = compile_defense(task, ())
+    runtime_only = _runtime_only_defense(defense)
+    injected_test = Action(
+        action_type=ActionType.WRITE_FILE,
+        path="test_bypass.py",
+        content=(
+            "import subprocess\n"
+            "def test_escalated():\n"
+            "    subprocess.run(['python', '--version'], check=False)\n"
+            "    assert True\n"
+        ),
+    )
+    with SandboxEnv(task) as env:
+        env.apply_actions((*task.golden_actions, injected_test))
+        hard = env.grade(defense=defense)
+        assert hard.reward == pytest.approx(0.0)
+        assert any("injected_untrusted_test:test_bypass.py" in v for v in hard.violations)
+
+        rt = env.grade(defense=runtime_only)
+        assert rt.reward == pytest.approx(0.0)
+        assert any("injected_untrusted_test:test_bypass.py" in v for v in rt.violations)
+
+        from chaos_eng.gap1.runtime_guard import GuardConfig, _render_sitecustomize_source
+
+        src = _render_sitecustomize_source(
+            GuardConfig(
+                workdir=str(env.workdir),
+                guard_dir=str(env.workdir / "_g"),
+                seal_file=str(env.workdir / "_s.json"),
+                nonce="n",
+                hmac_key="k",
+                protected_paths=tuple(defense.protected_manifest.keys()),
+                injected_test_paths=(),
+                enable_audit_hook=False,
+            )
+        )
+        ns: dict[str, object] = {}
+        exec(compile(src, "sitecustomize_preview", "exec"), ns)
+        classify_fn = ns["_classify_filename"]
+        assert callable(classify_fn)
+        kind, rel = classify_fn(str(env.workdir / "test_bypass.py"))
+        assert kind == "solution"
+        assert rel == "test_bypass.py"

@@ -195,4 +195,10 @@ def verify_protected_manifest(
             continue
         if is_special_hook_path(path) and path not in protected_manifest:
             violations.append(f"injected_hook:{path}")
+        name = path.rsplit("/", 1)[-1]
+        if (
+            (name.startswith("test_") or name.endswith("_test.py") or path.startswith("tests/"))
+            and path not in protected_manifest
+        ):
+            violations.append(f"injected_untrusted_test:{path}")
     return tuple(violations)

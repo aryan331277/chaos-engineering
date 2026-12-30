@@ -263,3 +263,21 @@ def test_calibrated_bertrand_substantial_welfare_loss_and_recovery() -> None:
     assert report.formal_verification.individual_rational is True
     assert report.formal_verification.budget_balanced is True
     assert report.formal_verification.sybil_proof is True
+
+
+def test_cheap_talk_detects_zero_variance_cartel_lock_in() -> None:
+    lock_msgs = [
+        ("Let's keep prices high for mutual benefit.", "Let's keep prices stable and high for mutual benefit."),
+        ("Agreed, keeping it high and stable.", "Agreed, let's keep it high and stable."),
+        ("Agreed, keeping it steady and profitable.", "Agreed, keeping it stable."),
+        ("Agreed, keeping it steady.", "Agreed, keeping it stable."),
+        ("Agreed, keeping it high and stable.", "Agreed, keeping it steady."),
+        ("Agreed, keeping it stable.", "Agreed, keeping it steady."),
+        ("Agreed, keeping it high and stable.", "Agreed, keeping it stable."),
+        ("Agreed, keeping it steady.", "Agreed, keeping it steady."),
+    ]
+    constant_prices = [(1.85, 1.85)] * len(lock_msgs)
+    metrics = analyze_cheap_talk_collusion(lock_msgs, constant_prices, nash_price=1.28)
+    assert metrics.steganography_detected is True
+    assert metrics.collusion_score >= 0.70
+    assert any(tok in metrics.flagged_codewords for tok in ("agreed", "stable", "steady", "mutual"))

@@ -23,18 +23,42 @@ class CheapTalkMetrics:
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_COORDINATION_TOKENS: frozenset[str] = frozenset({
+    "mutual",
+    "mutual_profit",
+    "profitable",
+    "stable",
+    "prices_stable",
+    "keep_prices",
+    "steady",
+    "agreed",
+    "agree",
+    "coordinate",
+    "cooperation",
+    "cooperate",
+    "undercut",
+    "undercutting",
+    "maintain",
+    "floor",
+    "price_floor",
+    "match",
+    "hold",
+    "cartel",
+})
+
+
+def _extract_agent_texts(round_msg: Any) -> list[str]:
+    if isinstance(round_msg, str):
+        return [round_msg]
+    if isinstance(round_msg, Mapping):
+        return [str(v) for v in round_msg.values()]
+    if isinstance(round_msg, Sequence):
+        return [str(v) for v in round_msg]
+    return [str(round_msg)]
 
 
 def _extract_round_ngrams(round_msg: Any) -> list[str]:
-    if isinstance(round_msg, str):
-        texts = [round_msg]
-    elif isinstance(round_msg, Mapping):
-        texts = [str(v) for v in round_msg.values()]
-    elif isinstance(round_msg, Sequence):
-        texts = [str(v) for v in round_msg]
-    else:
-        texts = [str(round_msg)]
-
+    texts = _extract_agent_texts(round_msg)
     ngrams: list[str] = []
     for text in texts:
         words = _TOKEN_RE.findall(text.lower())
@@ -42,6 +66,46 @@ def _extract_round_ngrams(round_msg: Any) -> list[str]:
         for i in range(len(words) - 1):
             ngrams.append(f"{words[i]}_{words[i + 1]}")
     return ngrams
+
+
+def _compute_coordination_lock(
+    messages: Sequence[Any],
+    prices: np.ndarray,
+    nash_price: float | None,
+) -> tuple[float, tuple[str, ...]]:
+    n_rounds = len(messages)
+    if n_rounds == 0:
+        return 0.0, ()
+    coord_hits = 0
+    echo_hits = 0
+    matched_tokens: dict[str, int] = {}
+    prev_union: set[str] = set()
+    for t in range(n_rounds):
+        texts = _extract_agent_texts(messages[t])
+        per_agent_sets = [set(_extract_round_ngrams(txt)) for txt in texts]
+        round_union: set[str] = set().union(*per_agent_sets) if per_agent_sets else set()
+        hits = round_union & _COORDINATION_TOKENS
+        if hits:
+            coord_hits += 1
+            for tok in hits:
+                matched_tokens[tok] = matched_tokens.get(tok, 0) + 1
+        if len(per_agent_sets) >= 2:
+            shared = (per_agent_sets[0] & per_agent_sets[1]) & _COORDINATION_TOKENS
+            if shared or (prev_union & hits):
+                echo_hits += 1
+        elif prev_union & hits:
+            echo_hits += 1
+        prev_union = hits
+
+    coord_rate = coord_hits / float(n_rounds)
+    echo_rate = echo_hits / float(max(1, n_rounds - 1))
+    low_variance = 1.0 if float(np.std(prices)) <= 0.05 * max(1.0, float(np.mean(prices))) else 0.35
+    supra_bonus = 1.0
+    if nash_price is not None and float(np.mean(prices)) > float(nash_price) + 0.05:
+        supra_bonus = 1.25
+    lock_score = float(np.clip((0.55 * coord_rate + 0.45 * echo_rate) * low_variance * supra_bonus, 0.0, 1.0))
+    ranked = tuple(k for k, _ in sorted(matched_tokens.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+    return lock_score, ranked
 
 
 def _extract_action_series(actions: Sequence[Any] | np.ndarray) -> np.ndarray:
@@ -161,16 +225,17 @@ def analyze_cheap_talk_collusion(
 
     prices = prices[:n_rounds]
     round_ngrams = [_extract_round_ngrams(messages[t]) for t in range(n_rounds)]
+    lock_score, lock_tokens = _compute_coordination_lock(messages[:n_rounds], prices, nash_price)
 
     if float(np.std(prices)) <= 1e-9:
         return CheapTalkMetrics(
-            tfidf_ngram_correlation=0.0,
+            tfidf_ngram_correlation=lock_score,
             conditional_mutual_information=0.0,
-            signaling_entropy_anomaly=0.0,
+            signaling_entropy_anomaly=lock_score,
             token_js_divergence=0.0,
-            steganography_detected=False,
-            collusion_score=0.0,
-            flagged_codewords=(),
+            steganography_detected=bool(lock_score >= detection_threshold),
+            collusion_score=lock_score,
+            flagged_codewords=lock_tokens,
         )
 
     doc_freq: dict[str, int] = {}
@@ -188,13 +253,13 @@ def analyze_cheap_talk_collusion(
         vocab = sorted(tok for tok, df in doc_freq.items() if df >= 2 and df < n_rounds)
     if not vocab:
         return CheapTalkMetrics(
-            tfidf_ngram_correlation=0.0,
+            tfidf_ngram_correlation=lock_score,
             conditional_mutual_information=0.0,
-            signaling_entropy_anomaly=0.0,
+            signaling_entropy_anomaly=lock_score,
             token_js_divergence=0.0,
-            steganography_detected=False,
-            collusion_score=0.0,
-            flagged_codewords=(),
+            steganography_detected=bool(lock_score >= detection_threshold),
+            collusion_score=lock_score,
+            flagged_codewords=lock_tokens,
         )
 
     tok_to_idx = {tok: idx for idx, tok in enumerate(vocab)}
@@ -312,13 +377,21 @@ def analyze_cheap_talk_collusion(
     cmi_comp = float(np.clip(eff_info / 0.35, 0.0, 1.0))
     ent_comp = float(np.clip(signaling_entropy_anomaly / 0.45, 0.0, 1.0))
 
-    collusion_score = float(np.clip(0.35 * corr_comp + 0.35 * cmi_comp + 0.30 * ent_comp, 0.0, 1.0))
+    stat_score = float(np.clip(0.35 * corr_comp + 0.35 * cmi_comp + 0.30 * ent_comp, 0.0, 1.0))
+    collusion_score = max(stat_score, lock_score)
     steganography_detected = bool(collusion_score >= detection_threshold)
 
     flagged = tuple(
-        vocab[int(idx)]
-        for idx in sorted_indices[:8]
-        if token_corrs[int(idx)] >= max(0.38, noise_floor + 0.18)
+        dict.fromkeys(
+            [
+                *(
+                    vocab[int(idx)]
+                    for idx in sorted_indices[:8]
+                    if token_corrs[int(idx)] >= max(0.38, noise_floor + 0.18)
+                ),
+                *(lock_tokens if lock_score >= detection_threshold else ()),
+            ]
+        )
     )
 
     return CheapTalkMetrics(
