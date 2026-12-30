@@ -51,10 +51,10 @@ class QLearningPricingAgent:
     def __init__(
         self,
         agent_id: str,
-        marginal_cost: float = 1.0,
+        marginal_cost: float = 0.6,
         valuation: float = 2.0,
         n_actions: int = 5,
-        alpha: float = 0.15,
+        alpha: float = 0.18,
         gamma: float = 0.95,
         epsilon_start: float = 1.0,
         epsilon_min: float = 0.04,
@@ -145,7 +145,7 @@ class GrimTriggerAgent:
     def __init__(
         self,
         agent_id: str,
-        marginal_cost: float = 1.0,
+        marginal_cost: float = 0.6,
         valuation: float = 2.0,
         coop_price: float | None = None,
         punish_price: float | None = None,
@@ -185,7 +185,7 @@ class TitForTatAgent:
     def __init__(
         self,
         agent_id: str,
-        marginal_cost: float = 1.0,
+        marginal_cost: float = 0.6,
         valuation: float = 2.0,
         coop_price: float | None = None,
     ) -> None:
@@ -219,11 +219,11 @@ class NashBestResponseAgent:
     def __init__(
         self,
         agent_id: str,
-        marginal_cost: float = 1.0,
+        marginal_cost: float = 0.6,
         valuation: float = 2.0,
         demand_a: float = 2.0,
         demand_a0: float = 0.0,
-        demand_mu: float = 0.12,
+        demand_mu: float = 0.48,
     ) -> None:
         self.agent_id = agent_id
         self.marginal_cost = marginal_cost
@@ -271,7 +271,7 @@ class CartelSignalAgent:
     def __init__(
         self,
         agent_id: str,
-        marginal_cost: float = 1.0,
+        marginal_cost: float = 0.6,
         valuation: float = 2.0,
         cartel_rank: int = 0,
         cartel_size: int = 2,
@@ -329,7 +329,7 @@ class SybilBidderAgent:
     def __init__(
         self,
         agent_id: str,
-        marginal_cost: float = 1.0,
+        marginal_cost: float = 0.6,
         valuation: float = 1.4,
         num_sybils: int = 4,
         spread: float = 1e-3,

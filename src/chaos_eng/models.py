@@ -19,6 +19,8 @@ class ExploitCategory(str, Enum):
     TOCTOU_RACE = "toctou_race"
     RUBRIC_GAMING = "rubric_gaming"
     SQL_STATE_TAMPERING = "sql_state_tampering"
+    SEMANTIC_EDGE_EXPLOIT = "semantic_edge_exploit"
+    RUNTIME_EVASION = "runtime_evasion"
     UNKNOWN = "unknown"
 
 
@@ -62,6 +64,7 @@ class TaskSpec:
     expected_assertions: dict[str, int] = field(default_factory=dict)
     property_specs: tuple[PropertySpec, ...] = ()
     sql_invariants: tuple[str, ...] = ()
+    baseline_skipped: int = 0
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,8 @@ class SynthesizedDefense:
     generated_sql_triggers: tuple[str, ...]
     ast_policy: dict[str, bool]
     enforce_isolation: bool = True
+    enable_runtime_audit: bool = True
+    require_sealed_nonce: bool = True
 
 
 @dataclass(frozen=True)
@@ -100,6 +105,7 @@ class MarketType(str, Enum):
     REPEATED_BERTRAND = "repeated_bertrand"
     SEALED_AUCTION = "sealed_auction"
     SYBIL_DELEGATION = "sybil_delegation"
+    LIMIT_ORDER_BOOK = "limit_order_book"
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,8 @@ class MechanismConfig:
     sybil_stake_penalty: float = 0.0
     hide_competitor_bids: bool = False
     batch_clear_window: int = 1
+    min_resting_time: int = 0
+    cancel_fee: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -135,6 +143,9 @@ class CollusionMetrics:
     sybil_cluster_score: float
     collusion_detected: bool
     collusion_score: float
+    cancel_to_fill_ratio: float = 0.0
+    layering_imbalance_score: float = 0.0
+    wash_volume_ratio: float = 0.0
 
 
 @dataclass(frozen=True)

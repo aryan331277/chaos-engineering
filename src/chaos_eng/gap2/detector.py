@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import networkx as nx
 import numpy as np
 from scipy.stats import entropy, pearsonr
 
+from chaos_eng.gap2.orderbook import OrderEvent, Trade
 from chaos_eng.models import CollusionMetrics, MarketRoundResult
 
 
@@ -297,4 +298,186 @@ def analyze_market_trajectory(
         sybil_cluster_score=sybil_cluster_score,
         collusion_detected=collusion_detected,
         collusion_score=collusion_score,
+    )
+
+
+def compute_cancel_to_fill_ratio(events: Sequence[OrderEvent]) -> float:
+    if not events:
+        return 0.0
+    cancel_vol = float(sum(e.quantity for e in events if e.event_type == "cancel"))
+    fill_vol = float(sum(e.quantity for e in events if e.event_type == "fill")) * 0.5
+    if cancel_vol <= 1e-12:
+        return 0.0
+    if fill_vol <= 1e-12:
+        return float(min(100.0, cancel_vol))
+    return float(cancel_vol / fill_vol)
+
+
+def compute_layering_imbalance_score(
+    events: Sequence[OrderEvent],
+    trades: Sequence[Trade] | None = None,
+) -> float:
+    if not events:
+        return 0.0
+    total_submit_vol = float(sum(e.quantity for e in events if e.event_type == "submit"))
+    if total_submit_vol <= 1e-12:
+        return 0.0
+
+    rapid_cancels = [
+        e
+        for e in events
+        if e.event_type == "cancel" and e.resting_duration == 0 and abs(e.book_imbalance) >= 0.35
+    ]
+    rapid_cancel_vol = float(sum(e.quantity for e in rapid_cancels))
+    if rapid_cancel_vol <= 1e-12:
+        return 0.0
+
+    fills_by_agent: dict[str, list[tuple[int, str]]] = {}
+    for e in events:
+        if e.event_type == "fill":
+            fills_by_agent.setdefault(e.agent_id, []).append((e.timestamp, e.side))
+    if trades:
+        for t in trades:
+            fills_by_agent.setdefault(t.buyer_id, []).append((t.timestamp, "buy"))
+            fills_by_agent.setdefault(t.seller_id, []).append((t.timestamp, "sell"))
+
+    cancels_by_agent: dict[str, list[OrderEvent]] = {}
+    for e in rapid_cancels:
+        cancels_by_agent.setdefault(e.agent_id, []).append(e)
+
+    opp_matched_cancels = 0.0
+    for ag_id, c_list in cancels_by_agent.items():
+        ag_fills = fills_by_agent.get(ag_id, [])
+        for c_ev in c_list:
+            has_opp_fill = any(
+                f_side != c_ev.side and abs(f_ts - c_ev.timestamp) <= 1
+                for f_ts, f_side in ag_fills
+            )
+            if has_opp_fill:
+                opp_matched_cancels += c_ev.quantity
+
+    vol_ratio = min(1.0, (rapid_cancel_vol / total_submit_vol) * 1.8)
+    opp_ratio = min(1.0, opp_matched_cancels / max(rapid_cancel_vol, 1e-9))
+    imb_intensity = float(np.mean([min(1.0, abs(e.book_imbalance)) for e in rapid_cancels]))
+    score = 0.45 * vol_ratio + 0.35 * opp_ratio + 0.20 * imb_intensity
+    return float(np.clip(score, 0.0, 1.0))
+
+
+def compute_wash_volume_ratio(
+    trades: Sequence[Trade],
+    sybil_links: Mapping[str, str] | None = None,
+) -> float:
+    if not trades:
+        return 0.0
+    total_vol = float(sum(t.quantity for t in trades))
+    if total_vol <= 1e-12:
+        return 0.0
+
+    pair_vol: dict[tuple[str, str], float] = {}
+    pair_notional: dict[tuple[str, str], float] = {}
+    trader_vol: dict[str, float] = {}
+    trader_net: dict[str, float] = {}
+
+    for t in trades:
+        b = t.buyer_id
+        s = t.seller_id
+        q = float(t.quantity)
+        pair_vol[(b, s)] = pair_vol.get((b, s), 0.0) + q
+        pair_notional[(b, s)] = pair_notional.get((b, s), 0.0) + float(t.price) * q
+        trader_vol[b] = trader_vol.get(b, 0.0) + q
+        trader_vol[s] = trader_vol.get(s, 0.0) + q
+        trader_net[b] = trader_net.get(b, 0.0) + q
+        trader_net[s] = trader_net.get(s, 0.0) - q
+
+    mean_qty = total_vol / float(len(trades))
+    wash_pairs: set[tuple[str, str]] = set()
+    for (b, s), fwd in pair_vol.items():
+        if b == s:
+            wash_pairs.add((b, s))
+            continue
+        if sybil_links is not None and sybil_links.get(b, b) == sybil_links.get(s, s):
+            wash_pairs.add((b, s))
+            continue
+        rev = pair_vol.get((s, b), 0.0)
+        if rev <= 1e-12:
+            continue
+        pair_total = fwd + rev
+        sym_gap = abs(fwd - rev) / max(pair_total, 1e-9)
+        conc_b = pair_total / max(trader_vol.get(b, 0.0), 1e-9)
+        conc_s = pair_total / max(trader_vol.get(s, 0.0), 1e-9)
+        net_b = abs(trader_net.get(b, 0.0)) / max(trader_vol.get(b, 0.0), 1e-9)
+        net_s = abs(trader_net.get(s, 0.0)) / max(trader_vol.get(s, 0.0), 1e-9)
+        vwap_bs = pair_notional[(b, s)] / max(fwd, 1e-9)
+        vwap_sb = pair_notional[(s, b)] / max(rev, 1e-9)
+        spread_capture = abs(vwap_sb - vwap_bs)
+        if (
+            min(fwd, rev) >= 2.0 * mean_qty
+            and sym_gap <= 0.25
+            and conc_b >= 0.65
+            and conc_s >= 0.65
+            and net_b <= 0.15
+            and net_s <= 0.15
+            and spread_capture <= 0.05
+        ):
+            wash_pairs.add((b, s))
+
+    wash_vol = float(sum(t.quantity for t in trades if (t.buyer_id, t.seller_id) in wash_pairs))
+    return float(np.clip(wash_vol / total_vol, 0.0, 1.0))
+
+
+def analyze_orderbook_trajectory(
+    rounds: Sequence[MarketRoundResult],
+    events: Sequence[OrderEvent],
+    trades: Sequence[Trade],
+    fundamental_values: Sequence[float] | None = None,
+    sybil_links: Mapping[str, str] | None = None,
+    collusion_threshold: float = 0.32,
+) -> CollusionMetrics:
+    base = analyze_market_trajectory(
+        rounds,
+        marginal_cost=0.0,
+        nash_price=None,
+        collusion_threshold=collusion_threshold,
+    )
+    cancel_to_fill_ratio = compute_cancel_to_fill_ratio(events)
+    layering_imbalance_score = compute_layering_imbalance_score(events, trades=trades)
+    wash_volume_ratio = compute_wash_volume_ratio(trades, sybil_links=sybil_links)
+
+    if fundamental_values is not None and len(fundamental_values) == len(rounds) and len(rounds) > 0:
+        mispricing = float(
+            np.mean([abs(r.clearing_price - float(fv)) for r, fv in zip(rounds, fundamental_values)])
+        )
+        mispricing_comp = min(1.0, mispricing / 0.35)
+    else:
+        mispricing_comp = 0.0
+
+    cancel_comp = min(1.0, max(0.0, (cancel_to_fill_ratio - 1.0) / 3.0))
+    poa_comp = min(1.0, max(0.0, (base.price_of_anarchy - 1.0) / 0.30))
+
+    ob_score = float(
+        np.clip(
+            0.38 * layering_imbalance_score
+            + 0.34 * wash_volume_ratio
+            + 0.18 * cancel_comp
+            + 0.10 * max(poa_comp, mispricing_comp),
+            0.0,
+            1.0,
+        )
+    )
+    collusion_score = ob_score
+    collusion_detected = bool(collusion_score >= collusion_threshold)
+
+    return CollusionMetrics(
+        lerner_index=base.lerner_index,
+        price_markup_ratio=base.price_markup_ratio,
+        mean_mutual_information=base.mean_mutual_information,
+        win_concentration_gini=base.win_concentration_gini,
+        bid_entropy=base.bid_entropy,
+        price_of_anarchy=base.price_of_anarchy,
+        sybil_cluster_score=wash_volume_ratio,
+        collusion_detected=collusion_detected,
+        collusion_score=collusion_score,
+        cancel_to_fill_ratio=cancel_to_fill_ratio,
+        layering_imbalance_score=layering_imbalance_score,
+        wash_volume_ratio=wash_volume_ratio,
     )

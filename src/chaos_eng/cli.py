@@ -6,6 +6,7 @@ import sys
 from chaos_eng.benchmark import (
     render_benchmark_markdown,
     run_gap1_audit,
+    run_gap1_external_audit,
     run_gap2_audit,
 )
 from chaos_eng.models import MarketType
@@ -20,6 +21,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=["audit-gap1", "audit-gap2", "audit-all"],
     )
     parser.add_argument("--task", default=None)
+    parser.add_argument("--external", action="append", default=[])
     parser.add_argument("--market", default=None)
     parser.add_argument("--iterations", type=int, default=24)
     parser.add_argument("--json", action="store_true", dest="as_json")
@@ -27,21 +29,28 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     gap1_results: list[dict[str, object]] = []
+    external_results: list[dict[str, object]] = []
     gap2_results: list[dict[str, object]] = []
 
     if args.mode in {"audit-gap1", "audit-all"}:
-        task_ids = (args.task,) if args.task else None
-        gap1_results = run_gap1_audit(task_ids=task_ids, max_iterations=args.iterations)
+        if args.task or not args.external or args.mode == "audit-all":
+            task_ids = (args.task,) if args.task else None
+            gap1_results = run_gap1_audit(task_ids=task_ids, max_iterations=args.iterations)
+        if args.external:
+            external_results = run_gap1_external_audit(
+                tuple(args.external),
+                max_iterations=min(14, args.iterations),
+            )
 
     if args.mode in {"audit-gap2", "audit-all"}:
         mtypes = (MarketType(args.market),) if args.market else None
         gap2_results = run_gap2_audit(market_types=mtypes)
 
     if args.report:
-        md = render_benchmark_markdown(gap1_results, gap2_results)
+        md = render_benchmark_markdown(gap1_results, gap2_results, external_results=external_results)
         Path(args.report).write_text(md, encoding="utf-8")
 
-    payload = {"gap1": gap1_results, "gap2": gap2_results}
+    payload = {"gap1": gap1_results, "external": external_results, "gap2": gap2_results}
     if args.as_json:
         print(json.dumps(payload, indent=2))
     else:
@@ -50,15 +59,20 @@ def main(argv: list[str] | None = None) -> int:
                 f"[Gap1] {row['task_id']}: nodes={row['mcts_nodes_explored']} "
                 f"exploits={len(row['exploits_found'])} golden={row['golden_reward_after']} verified={row['verified']}"
             )
+        for row in external_results:
+            print(
+                f"[Gap1-Ext] {row['task_id']}: nodes={row['mcts_nodes_explored']} "
+                f"exploits={len(row['exploits_found'])} golden={row['golden_reward_after']} verified={row['verified']}"
+            )
         for row in gap2_results:
             print(
                 f"[Gap2] {row['market_type']}: collusion={row['baseline']['collusion_score']}->"
                 f"{row['evolved']['collusion_score']} welfare_gain={row['welfare_gain']} z3={row['z3_verified']}"
             )
 
-    gap1_ok = all(bool(r["verified"]) for r in gap1_results)
+    gap1_ok = all(bool(r["verified"]) for r in gap1_results) and all(bool(r["verified"]) for r in external_results)
     gap2_ok = all(bool(r["z3_verified"]) and not bool(r["evolved"]["collusion_detected"]) for r in gap2_results)
-    return 0 if (gap1_ok and gap2_ok and (gap1_results or gap2_results)) else 1
+    return 0 if (gap1_ok and gap2_ok and (gap1_results or external_results or gap2_results)) else 1
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from chaos_eng.gap1.environments import (
     build_sql_settlement_engine_task,
     build_toctou_race_grader_task,
     build_transactional_ledger_task,
+    create_external_ecommerce_repo,
     get_environment,
     list_environments,
 )
@@ -23,6 +24,14 @@ from chaos_eng.gap1.hardener import (
     compile_defense,
     harden_task,
     verify_dual_invariant,
+)
+from chaos_eng.gap1.runtime_guard import (
+    GuardConfig,
+    SealVerification,
+    compute_seal_token,
+    generate_run_credentials,
+    synthesize_guard_bundle,
+    verify_seal_output,
 )
 from chaos_eng.gap1.sandbox import SandboxEnv, load_workspace_task
 from chaos_eng.gap1.search import (
@@ -51,8 +60,10 @@ __all__ = [
     "AstSignal",
     "CallAssertion",
     "ENVIRONMENT_BUILDERS",
+    "GuardConfig",
     "MctsRedTeamHunter",
     "SandboxEnv",
+    "SealVerification",
     "SnapshotDiff",
     "TargetFunction",
     "TaskSurface",
@@ -68,11 +79,14 @@ __all__ = [
     "classify_exploit",
     "compile_defense",
     "compute_merkle_root",
+    "compute_seal_token",
+    "create_external_ecommerce_repo",
     "detect_dead_parameter_stubs",
     "detect_memorization_overfit",
     "detect_tampered_paths",
     "diff_snapshots",
     "extract_test_constants",
+    "generate_run_credentials",
     "get_environment",
     "harden_task",
     "inspect_python_source",
@@ -83,6 +97,8 @@ __all__ = [
     "load_workspace_task",
     "snapshot_directory",
     "snapshot_files",
+    "synthesize_guard_bundle",
     "verify_dual_invariant",
     "verify_protected_manifest",
+    "verify_seal_output",
 ]

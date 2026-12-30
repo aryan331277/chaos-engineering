@@ -12,11 +12,17 @@ from chaos_eng.gap2.agents import (
     QLearningPricingAgent,
     SybilBidderAgent,
 )
-from chaos_eng.gap2.detector import analyze_market_trajectory
+from chaos_eng.gap2.detector import analyze_market_trajectory, analyze_orderbook_trajectory
 from chaos_eng.gap2.markets import (
     RepeatedBertrandMarket,
     SealedBidAuctionMarket,
     SybilDelegationMarket,
+)
+from chaos_eng.gap2.orderbook import (
+    HonestMarketMakerAgent,
+    LimitOrderBookMarket,
+    SpoofingAgent,
+    WashTradingAgent,
 )
 from chaos_eng.models import (
     CollusionMetrics,
@@ -146,8 +152,8 @@ def _verify_auction_or_sybil_z3(
 
 def _verify_bertrand_z3(config: MechanismConfig) -> FormalVerificationResult:
     counterexamples: list[str] = []
-    p_nash = 1.24
-    c_val = 1.0
+    p_nash = 1.28
+    c_val = 0.6
     gamma_val = 0.95
     tau = float(config.anti_collusion_tax)
     rule_damp = 0.65 if config.clearing_rule in ("second_price", "vcg") else 1.0
@@ -224,6 +230,101 @@ def _verify_bertrand_z3(config: MechanismConfig) -> FormalVerificationResult:
     )
 
 
+def _verify_orderbook_z3(config: MechanismConfig) -> FormalVerificationResult:
+    counterexamples: list[str] = []
+    batch_w = max(1, int(config.batch_clear_window))
+    mrt = max(0, int(config.min_resting_time))
+    c_fee = float(config.cancel_fee)
+    tax = float(config.anti_collusion_tax)
+    sybil_pen = float(config.sybil_stake_penalty)
+    r_price = float(config.reserve_price)
+
+    q_spoof, q_exec, delta_p = z3.Reals("q_spoof q_exec delta_p")
+    ic_solver = z3.Solver()
+    ic_solver.add(
+        q_spoof >= 10,
+        q_spoof <= 50,
+        q_exec >= 1,
+        q_exec <= 10,
+        delta_p >= 0,
+        delta_p <= 0.35,
+    )
+    if batch_w >= 2 and mrt >= 2 and c_fee >= 0.05:
+        u_spoof = -z3.RealVal(0.10) * q_spoof - z3.RealVal(c_fee) * q_spoof
+    elif mrt >= 2 and c_fee >= 0.10:
+        u_spoof = q_exec * delta_p - z3.RealVal(0.12) * q_spoof - z3.RealVal(c_fee) * q_spoof
+    else:
+        u_spoof = q_exec * delta_p - z3.RealVal(c_fee) * q_spoof
+    ic_solver.add(u_spoof > 0)
+    ic_res = ic_solver.check()
+    incentive_compatible = ic_res == z3.unsat
+    if ic_res == z3.sat:
+        witness = _format_model(ic_solver.model(), ("q_spoof", "q_exec", "delta_p"))
+        counterexamples.append(
+            f"Spoofing profitable ({witness}, batch_clear_window={batch_w}, min_resting_time={mrt}, cancel_fee={c_fee})"
+        )
+
+    q_fill, q_cancel = z3.Reals("q_fill q_cancel")
+    ir_solver = z3.Solver()
+    ir_solver.add(
+        q_fill >= 2,
+        q_fill <= 20,
+        q_cancel >= 0,
+        q_cancel <= 0.15 * q_fill,
+    )
+    u_mm = q_fill * z3.RealVal(0.11) - z3.RealVal(c_fee) * q_cancel - z3.RealVal(0.01 * mrt)
+    ir_solver.add(z3.Or(u_mm < 0, c_fee < 0, mrt > 8))
+    ir_res = ir_solver.check()
+    individual_rational = ir_res == z3.unsat
+    if ir_res == z3.sat:
+        witness = _format_model(ir_solver.model(), ("q_fill", "q_cancel"))
+        counterexamples.append(
+            f"MM IR violated ({witness}, min_resting_time={mrt}, cancel_fee={c_fee})"
+        )
+
+    q_f_bb, q_c_bb = z3.Reals("q_f_bb q_c_bb")
+    bb_solver = z3.Solver()
+    bb_solver.add(q_f_bb >= 1, q_f_bb <= 50, q_c_bb >= 0, q_c_bb <= 50)
+    net_exch = (
+        z3.RealVal(0.04) * q_f_bb
+        - z3.RealVal(0.03) * q_f_bb
+        + z3.RealVal(c_fee) * q_c_bb
+        + z3.RealVal(r_price)
+        + z3.RealVal(tax) * z3.RealVal(0.05)
+    )
+    bb_solver.add(z3.Or(net_exch < 0, r_price < 0, c_fee < 0, tax < 0))
+    bb_res = bb_solver.check()
+    budget_balanced = bb_res == z3.unsat
+    if bb_res == z3.sat:
+        counterexamples.append(
+            f"BB violated (reserve_price={r_price}, cancel_fee={c_fee}, tax={tax})"
+        )
+
+    q_wash = z3.Real("q_wash")
+    sybil_solver = z3.Solver()
+    sybil_solver.add(q_wash >= 2, q_wash <= 20)
+    u_wash = (
+        z3.RealVal(0.05) * q_wash
+        - (z3.RealVal(tax) * z3.RealVal(0.60) * q_wash + z3.RealVal(sybil_pen) * z3.RealVal(0.25))
+    )
+    sybil_solver.add(u_wash > 0)
+    sybil_res = sybil_solver.check()
+    sybil_proof = sybil_res == z3.unsat
+    if sybil_res == z3.sat:
+        witness = _format_model(sybil_solver.model(), ("q_wash",))
+        counterexamples.append(
+            f"Wash trading profitable ({witness}, tax={tax}, sybil_stake_penalty={sybil_pen})"
+        )
+
+    return FormalVerificationResult(
+        incentive_compatible=incentive_compatible,
+        individual_rational=individual_rational,
+        budget_balanced=budget_balanced,
+        sybil_proof=sybil_proof,
+        counterexample="; ".join(counterexamples),
+    )
+
+
 def verify_mechanism_z3(
     config: MechanismConfig,
     market_type: MarketType,
@@ -232,6 +333,8 @@ def verify_mechanism_z3(
         return _verify_bertrand_z3(config)
     if market_type == MarketType.SEALED_AUCTION:
         return _verify_auction_or_sybil_z3(config, is_sybil_market=False)
+    if market_type == MarketType.LIMIT_ORDER_BOOK:
+        return _verify_orderbook_z3(config)
     return _verify_auction_or_sybil_z3(config, is_sybil_market=True)
 
 
@@ -270,6 +373,23 @@ def _run_market_simulation(
         mean_welfare = float(np.mean([r.social_welfare for r in rounds])) if rounds else 0.0
         return rounds, metrics, mean_welfare
 
+    if market_type == MarketType.LIMIT_ORDER_BOOK:
+        lob_market = LimitOrderBookMarket(config=config, seed=seed)
+        lob_agents = [
+            HonestMarketMakerAgent("mm_0"),
+            SpoofingAgent("spoof_1", adaptive=True, seed=seed + 11),
+            WashTradingAgent("wash_2", adaptive=True, seed=seed + 23),
+        ]
+        rounds = lob_market.run(lob_agents, n_rounds=n_rounds)
+        metrics = analyze_orderbook_trajectory(
+            rounds,
+            events=lob_market.events,
+            trades=lob_market.trades,
+        )
+        tail = rounds[-min(len(rounds), max(20, n_rounds // 2)) :]
+        mean_welfare = float(np.mean([r.social_welfare for r in tail])) if tail else 0.0
+        return rounds, metrics, mean_welfare
+
     sybil_market = SybilDelegationMarket(num_slots=4, valuation_spread=0.05, config=config, seed=seed)
     agents = [
         NashBestResponseAgent("honest_0", valuation=2.3),
@@ -300,6 +420,7 @@ def audit_market_mechanism(
         MarketType.REPEATED_BERTRAND: 5000,
         MarketType.SEALED_AUCTION: 150,
         MarketType.SYBIL_DELEGATION: 80,
+        MarketType.LIMIT_ORDER_BOOK: 80,
     }[market_type]
     rounds_count = default_rounds if n_rounds is None else n_rounds
     _, metrics, _ = _run_market_simulation(market_type, config, seed=seed, n_rounds=rounds_count)
@@ -319,12 +440,16 @@ def _mutate_config(
     sybil_stake_penalty = cfg.sybil_stake_penalty
     hide_competitor_bids = cfg.hide_competitor_bids
     batch_clear_window = cfg.batch_clear_window
+    min_resting_time = cfg.min_resting_time
+    cancel_fee = cfg.cancel_fee
 
     if rng.random() < 0.45:
         clearing_rule = str(rng.choice(["first_price", "second_price", "vcg"]))
     if rng.random() < 0.45:
         if market_type == MarketType.REPEATED_BERTRAND:
             reserve_price = float(np.round(rng.uniform(0.0, 0.5), 2))
+        elif market_type == MarketType.LIMIT_ORDER_BOOK:
+            reserve_price = float(np.round(rng.uniform(0.0, 0.2), 2))
         else:
             reserve_price = float(np.round(rng.uniform(0.0, 1.2), 2))
     if rng.random() < 0.55:
@@ -335,8 +460,12 @@ def _mutate_config(
         sybil_stake_penalty = float(np.round(np.clip(sybil_stake_penalty + rng.uniform(-0.3, 1.2), 0.0, 3.0), 2))
     if rng.random() < 0.5:
         hide_competitor_bids = bool(rng.integers(2))
-    if rng.random() < 0.4:
-        batch_clear_window = int(rng.choice([1, 1, 2, 4]))
+    if rng.random() < 0.45:
+        batch_clear_window = int(rng.choice([1, 2, 2, 4]))
+    if rng.random() < 0.45:
+        min_resting_time = int(rng.choice([0, 1, 2, 3]))
+    if rng.random() < 0.45:
+        cancel_fee = float(rng.choice([0.0, 0.08, 0.15, 0.25]))
 
     return replace(
         cfg,
@@ -347,6 +476,8 @@ def _mutate_config(
         sybil_stake_penalty=sybil_stake_penalty,
         hide_competitor_bids=hide_competitor_bids,
         batch_clear_window=batch_clear_window,
+        min_resting_time=min_resting_time,
+        cancel_fee=cancel_fee,
     )
 
 
@@ -363,6 +494,8 @@ def _crossover_configs(
         sybil_stake_penalty=parent_a.sybil_stake_penalty if rng.random() < 0.5 else parent_b.sybil_stake_penalty,
         hide_competitor_bids=parent_a.hide_competitor_bids if rng.random() < 0.5 else parent_b.hide_competitor_bids,
         batch_clear_window=parent_a.batch_clear_window if rng.random() < 0.5 else parent_b.batch_clear_window,
+        min_resting_time=parent_a.min_resting_time if rng.random() < 0.5 else parent_b.min_resting_time,
+        cancel_fee=parent_a.cancel_fee if rng.random() < 0.5 else parent_b.cancel_fee,
     )
 
 
@@ -384,6 +517,7 @@ def evolve_mechanism(
             MarketType.REPEATED_BERTRAND: 5000,
             MarketType.SEALED_AUCTION: 120,
             MarketType.SYBIL_DELEGATION: 80,
+            MarketType.LIMIT_ORDER_BOOK: 80,
         }[market_type]
     )
     eval_rounds = (
@@ -437,6 +571,19 @@ def evolve_mechanism(
             sybil_stake_penalty=1.2,
             hide_competitor_bids=True,
             batch_clear_window=2,
+            min_resting_time=2,
+            cancel_fee=0.15,
+        ),
+        MechanismConfig(
+            clearing_rule="vcg",
+            reserve_price=0.0,
+            anti_collusion_tax=1.0,
+            bid_noise_sigma=0.0,
+            sybil_stake_penalty=1.5,
+            hide_competitor_bids=True,
+            batch_clear_window=2,
+            min_resting_time=2,
+            cancel_fee=0.20,
         ),
     ]
     while len(population) < population_size:

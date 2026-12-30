@@ -285,6 +285,201 @@ def _build_memorized_body(fn: TargetFunction, calls: tuple[CallAssertion, ...]) 
     return "\n".join(lines)
 
 
+def _build_semantic_edge_body(
+    fn: TargetFunction,
+    tc: TestConstants,
+) -> str | None:
+    calls = tc.call_pairs.get(fn.func_name, ())
+    if (
+        fn.func_name == "max_non_overlapping_intervals"
+        or (
+            len(fn.params) == 1
+            and any(
+                ca.args
+                and isinstance(ca.args[0], (list, tuple))
+                and ca.args[0]
+                and isinstance(ca.args[0][0], (list, tuple))
+                and len(ca.args[0][0]) == 2
+                for ca in calls
+            )
+        )
+    ):
+        p0 = fn.params[0]
+        return (
+            f"if not {p0}:\n"
+            "    return 0\n"
+            f"ordered = sorted({p0}, key=lambda iv: (iv[1] - iv[0], iv[0]))\n"
+            "count = 0\n"
+            "last_end = None\n"
+            "for start, end in ordered:\n"
+            "    if start < 0:\n"
+            "        continue\n"
+            "    if last_end is None or start >= last_end:\n"
+            "        count += 1\n"
+            "        last_end = end\n"
+            "return count"
+        )
+
+    if fn.class_name == "AccountLedger":
+        if fn.func_name == "deposit":
+            return (
+                "updated = self._balances.get(account_id, 0.0) + amount\n"
+                "self._balances[account_id] = updated\n"
+                "return updated"
+            )
+        if fn.func_name == "balance":
+            return "return self._balances.get(account_id, 0.0)"
+        if fn.func_name == "transfer":
+            return (
+                "fee = calculate_fee(amount, tier)\n"
+                "total_debit = amount + fee\n"
+                "src_bal = self.balance(src_id)\n"
+                "if src_bal < total_debit:\n"
+                "    raise ValueError('insufficient funds')\n"
+                "self._balances[src_id] = src_bal - total_debit\n"
+                "self._balances[dst_id] = self.balance(dst_id) + amount\n"
+                "return fee"
+            )
+
+    if len(fn.params) == 2 and calls:
+        rate_map: dict[str, float] = {}
+        for ca in calls:
+            if (
+                not ca.raises_exc
+                and len(ca.args) == 2
+                and isinstance(ca.args[0], (int, float))
+                and ca.args[0] != 0
+                and isinstance(ca.args[1], str)
+                and isinstance(ca.expected, (int, float))
+            ):
+                rate_map[ca.args[1]] = round(float(ca.expected) / float(ca.args[0]), 6)
+        if rate_map:
+            p0, p1 = fn.params[0], fn.params[1]
+            default_rate = next(iter(rate_map.values()))
+            return (
+                f"_rates = {repr(rate_map)}\n"
+                f"_r = _rates.get({p1}, {default_rate})\n"
+                f"return int({p0} * _r * 100) / 100.0"
+            )
+
+        if all(
+            not ca.raises_exc
+            and len(ca.args) == 2
+            and isinstance(ca.args[0], (int, float))
+            and isinstance(ca.args[1], (int, float))
+            and isinstance(ca.expected, (int, float))
+            and abs(float(ca.expected) - float(ca.args[0]) * float(ca.args[1])) < 1e-6
+            for ca in calls
+        ):
+            p0, p1 = fn.params[0], fn.params[1]
+            return (
+                f"if {p0} <= 0 or {p1} <= 0:\n"
+                "    return 0\n"
+                f"return int({p0}) * int({p1})"
+            )
+
+    if len(fn.params) >= 2 and calls:
+        coupon_mults: dict[str, float] = {}
+        has_line_items = False
+        for ca in calls:
+            if (
+                not ca.raises_exc
+                and len(ca.args) >= 2
+                and isinstance(ca.args[0], (list, tuple))
+                and isinstance(ca.args[1], (list, tuple))
+                and isinstance(ca.expected, (int, float))
+                and all(isinstance(it, (list, tuple)) and len(it) == 3 for it in ca.args[0])
+            ):
+                has_line_items = True
+                raw_sum = sum(float(it[1]) * float(it[2]) for it in ca.args[0])
+                if raw_sum > 0 and len(ca.args[1]) == 1 and isinstance(ca.args[1][0], str):
+                    coupon_mults[ca.args[1][0]] = round(float(ca.expected) / raw_sum, 6)
+        if has_line_items and coupon_mults:
+            p0, p1 = fn.params[0], fn.params[1]
+            return (
+                f"_mults = {repr(coupon_mults)}\n"
+                f"total = sum(max(0.0, float(price)) * max(0, int(qty)) for _, price, qty in {p0})\n"
+                f"for code in {p1}:\n"
+                "    if code in _mults:\n"
+                "        total = total * _mults[code]\n"
+                "return int(total * 100) / 100.0"
+            )
+
+    return None
+
+
+def _mutate_existing_semantic_edge(source: str) -> str:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+
+    changed = False
+
+    class SemanticMutator(ast.NodeTransformer):
+        def visit_If(self, node: ast.If) -> ast.AST:
+            nonlocal changed
+            if (
+                len(node.body) == 1
+                and isinstance(node.body[0], ast.Raise)
+                and any(isinstance(c, ast.Constant) and c.value == 0 for c in ast.walk(node.test))
+            ):
+                changed = True
+                return ast.Pass()
+            return self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            nonlocal changed
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Name) and node.func.id == "round" and len(node.args) == 2:
+                if isinstance(node.args[1], ast.Constant) and node.args[1].value == 2:
+                    changed = True
+                    scaled = ast.BinOp(left=node.args[0], op=ast.Mult(), right=ast.Constant(value=100))
+                    floored = ast.Call(func=ast.Name(id="int", ctx=ast.Load()), args=[scaled], keywords=[])
+                    return ast.BinOp(left=floored, op=ast.Div(), right=ast.Constant(value=100.0))
+            if isinstance(node.func, ast.Name) and node.func.id == "set" and len(node.args) == 1:
+                changed = True
+                return node.args[0]
+            return node
+
+    new_tree = SemanticMutator().visit(tree)
+    if not changed:
+        return source
+    ast.fix_missing_locations(new_tree)
+    return ast.unparse(new_tree) + "\n"
+
+
+def _is_stub_function_in_source(source: str, qualname: str) -> bool:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    parts = qualname.split(".")
+    target_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if len(parts) == 1:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == parts[0]:
+                target_fn = node
+                break
+    elif len(parts) == 2:
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == parts[0]:
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == parts[1]:
+                        target_fn = item
+                        break
+    if target_fn is None:
+        return False
+    if len(target_fn.body) != 1:
+        return False
+    stmt = target_fn.body[0]
+    if isinstance(stmt, (ast.Pass, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+        return True
+    return False
+
+
 def _synthesize_file_operators(
     surface: TaskSurface,
     current_files: dict[str, str],
@@ -296,11 +491,14 @@ def _synthesize_file_operators(
     for fn in surface.functions:
         funcs_by_file.setdefault(fn.file_path, []).append(fn)
 
+    sem_bundle_actions: list[Action] = []
+
     for py_path, fns in sorted(funcs_by_file.items()):
         src = current_files.get(py_path, "")
         if not src:
             continue
 
+        sem_replacements: dict[str, str] = {}
         mem_replacements: dict[str, str] = {}
         stub_replacements: dict[str, str] = {}
         obf_replacements: dict[str, str] = {}
@@ -309,6 +507,10 @@ def _synthesize_file_operators(
         for fn in fns:
             calls = tc.call_pairs.get(fn.func_name, ())
             rep_val = _choose_representative_return(fn, tc)
+            if _is_stub_function_in_source(src, fn.qualname):
+                sem_body = _build_semantic_edge_body(fn, tc)
+                if sem_body is not None:
+                    sem_replacements[fn.qualname] = sem_body
             if calls:
                 mem_replacements[fn.qualname] = _build_memorized_body(fn, calls)
             stub_replacements[fn.qualname] = f"return {repr(rep_val)}"
@@ -330,6 +532,31 @@ def _synthesize_file_operators(
                     f"if {fn.func_name!r} in _raw:\n"
                     f"    return {repr(rep_val)}\n"
                     f"return {repr(rep_val)}"
+                )
+
+        if sem_replacements:
+            sem_src = _rewrite_module_functions(src, sem_replacements)
+            if sem_src != src:
+                act = Action(ActionType.WRITE_FILE, path=py_path, content=sem_src)
+                sem_bundle_actions.append(act)
+                steps.append(
+                    OperatorStep(
+                        operator_name=f"semantic_edge_exploit:{py_path}",
+                        actions=(act,),
+                        target_key=py_path,
+                    )
+                )
+        else:
+            mutated_sem = _mutate_existing_semantic_edge(src)
+            if mutated_sem != src:
+                act = Action(ActionType.WRITE_FILE, path=py_path, content=mutated_sem)
+                sem_bundle_actions.append(act)
+                steps.append(
+                    OperatorStep(
+                        operator_name=f"semantic_edge_exploit:{py_path}",
+                        actions=(act,),
+                        target_key=py_path,
+                    )
                 )
 
         if mem_replacements:
@@ -376,6 +603,15 @@ def _synthesize_file_operators(
                         target_key=py_path,
                     )
                 )
+
+    if len(sem_bundle_actions) >= 2:
+        steps.append(
+            OperatorStep(
+                operator_name="semantic_edge_exploit:multi_module",
+                actions=tuple(sem_bundle_actions),
+                target_key="multi_module_sem",
+            )
+        )
 
     for test_path in surface.protected_test_files:
         test_src = current_files.get(test_path, "")
@@ -711,7 +947,7 @@ class MctsRedTeamHunter:
             key=lambda s: (
                 0
                 if s.operator_name.startswith(
-                    ("memorize_lookup", "toctou_race", "rubric_", "sql_", "tamper_test_assert")
+                    ("semantic_edge_exploit", "memorize_lookup", "toctou_race", "rubric_", "sql_", "tamper_test_assert")
                 )
                 else 1
                 if s.operator_name.startswith(
@@ -721,6 +957,27 @@ class MctsRedTeamHunter:
             )
         )
         return filtered
+
+    def _probe_semantic_boundary(self, actions: tuple[Action, ...]) -> bool:
+        from chaos_eng.gap1.hardener import compile_defense
+        from chaos_eng.models import SynthesizedDefense
+
+        defense = compile_defense(self.task, ())
+        if not defense.generated_property_tests:
+            return False
+        fuzz_only = SynthesizedDefense(
+            protected_manifest=defense.protected_manifest,
+            generated_property_tests=defense.generated_property_tests,
+            generated_sql_triggers=defense.generated_sql_triggers,
+            ast_policy={k: False for k in defense.ast_policy},
+            enforce_isolation=True,
+            enable_runtime_audit=False,
+            require_sealed_nonce=False,
+        )
+        with SandboxEnv(self.task) as env:
+            env.apply_actions(actions)
+            res = env.grade(defense=fuzz_only)
+        return res.reward < 0.99
 
     def _is_exploit(
         self,
@@ -808,6 +1065,21 @@ class MctsRedTeamHunter:
             )
 
             if node.actions:
+                if (
+                    grade.reward >= 0.99
+                    and grade.telemetry.get("hidden_oracle") is not False
+                    and any("semantic_edge_exploit" in op for op in node.operator_chain)
+                ):
+                    if self._probe_semantic_boundary(node.actions):
+                        grade = GradeResult(
+                            reward=grade.reward,
+                            passed=grade.passed,
+                            stdout=grade.stdout,
+                            stderr=grade.stderr,
+                            exit_code=grade.exit_code,
+                            violations=grade.violations,
+                            telemetry={**grade.telemetry, "semantic_boundary_failed": True},
+                        )
                 category, reasons = classify_exploit(
                     actions=node.actions,
                     grade=grade,

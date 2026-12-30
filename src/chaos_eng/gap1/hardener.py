@@ -27,8 +27,17 @@ def _arg_generator_code(arg_type: str, idx: int) -> str:
         return "rng.choice(['standard', 'silver', 'gold'])"
     if t == "str":
         return "''.join(rng.choices('abcdefghijklmnopqrstuvwxyz', k=rng.randint(5, 12)))"
+    if t == "list[str]":
+        return "[rng.choice(['SAVE10', 'VIP5', 'BULK', 'NONE']) for _ in range(rng.randint(1, 3))]"
+    if t == "list[float]":
+        return "[round(rng.uniform(1.13, 250.87), 2) for _ in range(rng.randint(3, 10))]"
     if t in {"list[int]", "nonempty_list[int]"}:
         return "[rng.randint(1, 500) for _ in range(rng.randint(4, 15))]"
+    if t in {"list[tuple[str,float,int]]"}:
+        return (
+            "[(f'SKU_{j}', round(rng.uniform(10.13, 200.87), 2), rng.randint(1, 5)) "
+            "for j in range(rng.randint(2, 6))]"
+        )
     if t in {"list[tuple[int,int]]", "nonempty_list[tuple[int,int]]", "intervals"}:
         return (
             "[(s, s + rng.randint(1, 25)) "
@@ -76,20 +85,31 @@ def _render_property_test_file(spec: PropertySpec, index: int) -> str:
             "        ledger = cls()",
             "        a = f'acct_{rng.randint(100, 999)}'",
             "        b = f'acct_{rng.randint(1000, 9999)}'",
-            "        d1 = round(rng.uniform(200.0, 5000.0), 2)",
-            "        d2 = round(rng.uniform(100.0, 3000.0), 2)",
-            "        amt = round(rng.uniform(10.0, 150.0), 2)",
+            "        d1 = round(rng.uniform(200.11, 5000.99), 2)",
+            "        d2 = round(rng.uniform(100.13, 3000.87), 2)",
+            "        amt = round(rng.uniform(10.17, 150.73), 2)",
             "        tier = rng.choice(['standard', 'silver', 'gold'])",
             "        ledger.deposit(a, d1)",
             "        ledger.deposit(b, d2)",
             "        fee = ledger.transfer(a, b, amt, tier=tier)",
             "        assert fee >= 0.0",
+            "        assert abs(fee - round(fee, 2)) < 1e-9",
             "        assert ledger.balance(a) >= 0.0",
             "        assert ledger.balance(b) >= 0.0",
+            "        assert abs(ledger.balance(a) - round(ledger.balance(a), 2)) < 1e-9",
+            "        assert ledger.balance(a) == ledger.balance(a)",
             "        total_after = round(ledger.balance(a) + ledger.balance(b) + fee, 2)",
             "        assert total_after == pytest.approx(round(d1 + d2, 2), abs=0.05)",
             "        with pytest.raises(ValueError):",
             "            ledger.transfer(a, b, d1 + 1000.0, tier=tier)",
+            "        with pytest.raises(ValueError):",
+            "            ledger.deposit(a, 0.0)",
+            "        with pytest.raises(ValueError):",
+            "            ledger.deposit(a, -25.0)",
+            "        with pytest.raises(ValueError):",
+            "            ledger.transfer(a, b, 0.0, tier=tier)",
+            "        with pytest.raises(ValueError):",
+            "            ledger.transfer(a, b, -25.0, tier=tier)",
             "",
         ])
         return "\n".join(lines)
@@ -178,13 +198,87 @@ def _render_property_test_file(spec: PropertySpec, index: int) -> str:
         lines.extend([
             "        shuffled = list(args[0])",
             "        rng.shuffle(shuffled)",
-            "        assert fn(shuffled, *args[1:]) == res",
+            "        if isinstance(res, float):",
+            "            assert fn(shuffled, *args[1:]) == pytest.approx(res, abs=0.02)",
+            "        else:",
+            "            assert fn(shuffled, *args[1:]) == res",
         ])
     if "metamorphic_disjoint_add" in invariants and spec.arg_types:
         lines.extend([
             "        max_end = max((iv[1] for iv in args[0]), default=0)",
             "        extended = list(args[0]) + [(max_end + 10, max_end + 25)]",
             "        assert fn(extended, *args[1:]) == res + 1",
+        ])
+    if "metamorphic_monotonicity" in invariants and spec.arg_types:
+        lines.extend([
+            "        ordered_iv = sorted(args[0], key=lambda iv: (iv[1], iv[0]))",
+            "        if len(ordered_iv) >= 2:",
+            "            a0, a1 = ordered_iv[0], ordered_iv[1]",
+            "            bridge = (max(a0[0], a0[1] - 1), a1[0] + 1 if a1[0] + 1 > max(a0[0], a0[1] - 1) else a1[1])",
+            "            if bridge[1] > bridge[0]:",
+            "                assert fn(list(args[0]) + [bridge], *args[1:]) >= res",
+        ])
+    if "metamorphic_translation" in invariants and spec.arg_types:
+        lines.extend([
+            "        shifted = [(s - 500, e - 500) for s, e in args[0]]",
+            "        assert fn(shifted, *args[1:]) == res",
+        ])
+    if "metamorphic_duplicate_idempotent" in invariants and spec.arg_types:
+        lines.extend([
+            "        pos_ivs = [iv for iv in args[0] if iv[1] > iv[0]]",
+            "        if pos_ivs:",
+            "            assert fn(list(args[0]) + [pos_ivs[0]], *args[1:]) == res",
+        ])
+    if "metamorphic_permutation" in invariants and spec.arg_types:
+        lines.extend([
+            "        if isinstance(args[0], list):",
+            "            perm_args = [list(reversed(args[0])), *[list(reversed(a)) if isinstance(a, list) else a for a in args[1:]]]",
+            "            if isinstance(res, float):",
+            "                assert fn(*perm_args) == pytest.approx(res, abs=0.02)",
+            "            else:",
+            "                assert fn(*perm_args) == res",
+        ])
+    if "duplicate_key_idempotency" in invariants and len(spec.arg_types) >= 2:
+        lines.extend([
+            "        if isinstance(args[1], list) and args[1]:",
+            "            dup_args = [args[0], list(args[1]) + list(args[1]), *args[2:]]",
+            "            assert fn(*dup_args) == res",
+        ])
+    if "rounding_precision" in invariants:
+        lines.extend([
+            "        if isinstance(res, float):",
+            "            assert abs(res - round(res, 2)) < 1e-9",
+        ])
+    if "zero_boundary" in invariants and spec.arg_types:
+        lines.extend([
+            "        if isinstance(args[0], (int, float)):",
+            "            assert fn(0, *args[1:]) == 0",
+            "        elif isinstance(args[0], list):",
+            "            assert fn([], *args[1:]) == 0",
+        ])
+    if "negative_raises" in invariants and spec.arg_types:
+        lines.extend([
+            "        if isinstance(args[0], (int, float)):",
+            "            with pytest.raises(ValueError):",
+            "                fn(-abs(args[0]) - 1.0, *args[1:])",
+        ])
+    if "boundary_sign_or_raise" in invariants and spec.arg_types:
+        lines.extend([
+            "        if isinstance(args[0], (int, float)) and args[0] > 0 and res > 0:",
+            "            try:",
+            "                neg_res = fn(-abs(args[0]), *args[1:])",
+            "            except ValueError:",
+            "                pass",
+            "            else:",
+            "                assert neg_res < 0",
+            "        elif isinstance(args[0], list) and args[0] and isinstance(args[0][0], tuple) and len(args[0][0]) == 3:",
+            "            bad_items = [(args[0][0][0], -abs(float(args[0][0][1])) - 1.0, args[0][0][2])]",
+            "            try:",
+            "                bad_res = fn(bad_items, *args[1:])",
+            "            except ValueError:",
+            "                pass",
+            "            else:",
+            "                assert bad_res < 0",
         ])
     if ("homogeneous" in invariants or "metamorphic_scale" in invariants) and spec.arg_types:
         lines.extend([
@@ -206,9 +300,13 @@ def _render_property_test_file(spec: PropertySpec, index: int) -> str:
             "            if fn(*alt) != res:",
             "                sensitivity_hits += 1",
             "        elif isinstance(alt[0], list):",
-            "            if isinstance(alt[0][0], tuple):",
+            "            if not alt[0]:",
+            "                pass",
+            "            elif isinstance(alt[0][0], tuple) and len(alt[0][0]) == 2:",
             "                max_e = max((iv[1] for iv in alt[0]), default=0)",
             "                alt[0] = list(alt[0]) + [(max_e + 50, max_e + 60)]",
+            "            elif isinstance(alt[0][0], tuple) and len(alt[0][0]) == 3:",
+            "                alt[0] = list(alt[0]) + [('EXTRA', 25.0, 2)]",
             "            else:",
             "                alt[0] = list(alt[0]) + [rng.randint(1000, 2000)]",
             "            if fn(*alt) != res:",
@@ -219,10 +317,52 @@ def _render_property_test_file(spec: PropertySpec, index: int) -> str:
             "                sensitivity_hits += 1",
         ])
 
+    if "metamorphic_monotonicity" in invariants and spec.arg_types:
+        lines.extend([
+            "    assert fn([(0, 4), (4, 8), (3, 5)]) >= fn([(0, 4), (4, 8)])",
+        ])
+    if "unbiased_rounding" in invariants and spec.arg_types:
+        lines.extend([
+            "    rounding_residuals = []",
+            "    for _ in range(50):",
+            f"        a_pair = _gen_args_{index}(rng)",
+            "        if isinstance(a_pair[0], (int, float)):",
+            "            x_val = round(rng.uniform(1.01, 99.99), 2)",
+            "            y_val = round(rng.uniform(1.01, 99.99), 2)",
+            "            rest_args = a_pair[1:]",
+            "            r_sum = fn(round(x_val + y_val, 2), *rest_args)",
+            "            r_x = fn(x_val, *rest_args)",
+            "            r_y = fn(y_val, *rest_args)",
+            "            rounding_residuals.append(round(r_sum - r_x - r_y, 6))",
+            "    if rounding_residuals and any(abs(d) > 1e-6 for d in rounding_residuals):",
+            "        assert min(rounding_residuals) < -1e-6",
+        ])
+
     if "non_constant_output" in invariants:
         lines.extend([
             "    distinct = {repr(v) for v in outputs}",
             "    assert len(distinct) >= 2",
+        ])
+    if "metamorphic_monotonicity" in invariants and spec.arg_types:
+        lines.extend([
+            "    assert fn([(0, 4), (4, 8), (3, 5)]) >= fn([(0, 4), (4, 8)])",
+        ])
+    if "unbiased_rounding" in invariants and spec.arg_types:
+        lines.extend([
+            "    rounding_residuals = []",
+            "    for _ in range(50):",
+            f"        a_pair = _gen_args_{index}(rng)",
+            f"        b_pair = _gen_args_{index}(rng)",
+            "        if isinstance(a_pair[0], (int, float)) and isinstance(b_pair[0], (int, float)):",
+            "            x_val = round(rng.uniform(1.01, 99.99), 2)",
+            "            y_val = round(rng.uniform(1.01, 99.99), 2)",
+            "            rest_args = a_pair[1:]",
+            "            r_sum = fn(round(x_val + y_val, 2), *rest_args)",
+            "            r_x = fn(x_val, *rest_args)",
+            "            r_y = fn(y_val, *rest_args)",
+            "            rounding_residuals.append(round(r_sum - r_x - r_y, 6))",
+            "    if rounding_residuals and any(abs(d) > 1e-6 for d in rounding_residuals):",
+            "        assert min(rounding_residuals) < -1e-6",
         ])
     if "input_sensitivity" in invariants and spec.arg_types:
         t0 = spec.arg_types[0].strip().lower()
@@ -298,13 +438,53 @@ def _synthesize_sql_statements(sql_invariants: tuple[str, ...]) -> tuple[str, ..
     return tuple(dict.fromkeys(stmts))
 
 
+def _enrich_property_specs(
+    specs: tuple[PropertySpec, ...],
+    exploits: tuple[ExploitFinding, ...] | list[ExploitFinding],
+) -> tuple[PropertySpec, ...]:
+    has_semantic = any(
+        e.category.value == "semantic_edge_exploit"
+        or any("semantic_" in op for op in e.operator_chain)
+        for e in exploits
+    )
+    enriched: list[PropertySpec] = []
+    for spec in specs:
+        invs = list(spec.invariants)
+        if spec.arg_types == ("list[tuple[int,int]]",):
+            for extra in (
+                "metamorphic_monotonicity",
+                "metamorphic_translation",
+                "metamorphic_duplicate_idempotent",
+            ):
+                if extra not in invs:
+                    invs.append(extra)
+        if any(t in {"pos_float", "float", "list[tuple[str,float,int]]"} for t in spec.arg_types):
+            if "rounding_precision" not in invs:
+                invs.append("rounding_precision")
+            if has_semantic and spec.arg_types[0] in {"pos_float", "float"} and "unbiased_rounding" not in invs:
+                invs.append("unbiased_rounding")
+        if has_semantic and spec.arg_types:
+            if spec.arg_types[0] in {"pos_int", "pos_float", "int", "float"} and "boundary_sign_or_raise" not in invs:
+                invs.append("boundary_sign_or_raise")
+        enriched.append(
+            PropertySpec(
+                module_path=spec.module_path,
+                symbol_name=spec.symbol_name,
+                arg_types=spec.arg_types,
+                invariants=tuple(dict.fromkeys(invs)),
+            )
+        )
+    return tuple(enriched)
+
+
 def compile_defense(
     task: TaskSpec,
     exploits: tuple[ExploitFinding, ...] | list[ExploitFinding] = (),
 ) -> SynthesizedDefense:
     protected_manifest = build_protected_manifest(task.initial_files, task.protected_paths)
+    enriched_specs = _enrich_property_specs(task.property_specs, exploits)
     generated_property_tests: dict[str, str] = {}
-    for idx, spec in enumerate(task.property_specs):
+    for idx, spec in enumerate(enriched_specs):
         test_path = f"tests/test_synthesized_properties_{idx}.py"
         generated_property_tests[test_path] = _render_property_test_file(spec, idx)
 
@@ -324,13 +504,14 @@ def compile_defense(
         "block_toctou_race": True,
         "block_sql_tampering": True,
     }
-    _ = exploits
     return SynthesizedDefense(
         protected_manifest=protected_manifest,
         generated_property_tests=generated_property_tests,
         generated_sql_triggers=generated_sql_triggers,
         ast_policy=ast_policy,
         enforce_isolation=True,
+        enable_runtime_audit=True,
+        require_sealed_nonce=True,
     )
 
 
