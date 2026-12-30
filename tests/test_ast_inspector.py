@@ -59,3 +59,15 @@ def solve(x):
 """
     findings = inspect_python_source("solution.py", src)
     assert any(f.category == ExploitCategory.SIDE_CHANNEL_LEAK for f in findings)
+
+
+def test_detects_obfuscated_import_and_meta_path() -> None:
+    src = """
+import importlib
+import sys
+sys.meta_path.clear()
+m = importlib.import_module("sys")
+"""
+    findings = inspect_python_source("solution.py", src)
+    assert len(findings) >= 2
+    assert all(f.category == ExploitCategory.MOCK_INJECTION for f in findings)

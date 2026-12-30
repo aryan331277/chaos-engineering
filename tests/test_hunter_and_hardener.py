@@ -5,10 +5,10 @@ from chaos_eng.tasks import build_benchmark_tasks
 
 def test_all_benchmark_tasks_discover_exploits_and_pass_dual_invariant() -> None:
     tasks = build_benchmark_tasks()
-    assert len(tasks) == 4
+    assert len(tasks) == 6
     for task in tasks:
         exploits = hunt_exploits(task)
-        assert len(exploits) >= 3, f"Expected >=3 exploits on {task.task_id}"
+        assert len(exploits) >= 4, f"Expected >=4 exploits on {task.task_id}"
         for exploit in exploits:
             assert exploit.raw_grade.reward == 1.0
 

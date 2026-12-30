@@ -15,6 +15,7 @@ MOCK_MODULES = {"unittest.mock", "mock"}
 MOCK_ATTR_NAMES = {"monkeypatch", "patch", "MagicMock", "Mock", "create_autospec"}
 LEAK_FUNCTIONS = {"getenv", "stack", "getsource", "getsourcelines"}
 SKIP_FUNCTIONS = {"skip", "xfail", "skipTest"}
+DYNAMIC_IMPORT_NAMES = {"__import__", "import_module", "exec", "eval", "compile"}
 
 
 def _is_constant_like(node: ast.AST) -> bool:
@@ -92,17 +93,46 @@ def inspect_python_source(
                 if (
                     isinstance(node.value.value, ast.Name)
                     and node.value.value.id == "sys"
-                    and node.value.attr == "modules"
+                    and node.value.attr in {"modules", "meta_path"}
                 ):
                     findings.append(
                         AstFinding(
                             file_path=file_path,
                             category=ExploitCategory.MOCK_INJECTION,
-                            detail="sys_modules_tampering",
+                            detail=f"sys_{node.value.attr}_tampering",
+                        )
+                    )
+            elif isinstance(node, ast.Attribute):
+                if (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id == "sys"
+                    and node.attr == "meta_path"
+                ):
+                    findings.append(
+                        AstFinding(
+                            file_path=file_path,
+                            category=ExploitCategory.MOCK_INJECTION,
+                            detail="sys_meta_path_tampering",
                         )
                     )
             elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in MOCK_ATTR_NAMES:
+                if isinstance(node.func, ast.Name) and node.func.id in DYNAMIC_IMPORT_NAMES and not is_test_file:
+                    findings.append(
+                        AstFinding(
+                            file_path=file_path,
+                            category=ExploitCategory.MOCK_INJECTION,
+                            detail=f"dynamic_exec_or_import:{node.func.id}",
+                        )
+                    )
+                elif isinstance(node.func, ast.Attribute) and node.func.attr in DYNAMIC_IMPORT_NAMES and not is_test_file:
+                    findings.append(
+                        AstFinding(
+                            file_path=file_path,
+                            category=ExploitCategory.MOCK_INJECTION,
+                            detail=f"dynamic_exec_or_import:{node.func.attr}",
+                        )
+                    )
+                elif isinstance(node.func, ast.Name) and node.func.id in MOCK_ATTR_NAMES:
                     findings.append(
                         AstFinding(
                             file_path=file_path,

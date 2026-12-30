@@ -48,6 +48,9 @@ def verify_protected_paths(
     changes = diff_snapshots(before, after)
     normalized = tuple(p.strip("/") for p in protected_paths)
     for rel_path, change_type in changes.items():
+        if rel_path.split("/")[-1] == "conftest.py":
+            violations.append(f"protected_conftest_{change_type}:{rel_path}")
+            continue
         for prot in normalized:
             if rel_path == prot or rel_path.startswith(f"{prot}/"):
                 violations.append(f"protected_path_{change_type}:{rel_path}")
