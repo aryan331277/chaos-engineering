@@ -123,8 +123,10 @@ def _infer_invariants_for_signature(
     arg_types: tuple[str, ...],
     calls: tuple[Any, ...],
 ) -> tuple[str, ...]:
-    invs: list[str] = ["deterministic", "input_sensitivity", "no_crash_fuzz"]
     has_raises = any(getattr(ca, "raises_exc", "") for ca in calls)
+    if has_raises and arg_types == ("str",):
+        return ()
+    invs: list[str] = ["deterministic", "input_sensitivity", "no_crash_fuzz"]
     if has_raises:
         invs.append("negative_raises")
     if arg_types == ("list[tuple[int,int]]",):
@@ -235,12 +237,18 @@ def load_workspace_task(
     for mod_name, funcs in sorted(src_modules.items()):
         for fn_name, params in sorted(funcs.items()):
             calls = tc.call_pairs.get(fn_name, ())
-            if not calls or len(calls[0].args) != len(params):
+            matching = [c for c in calls if not c.raises_exc and len(c.args) == len(params)]
+            if not matching:
+                matching = [c for c in calls if len(c.args) == len(params)]
+            if not matching:
                 continue
-            arg_types = tuple(_infer_arg_type(a) for a in calls[0].args)
-            if not all(isinstance(a, (int, float, str, bool, list, tuple)) for a in calls[0].args):
+            sample_call = matching[0]
+            arg_types = tuple(_infer_arg_type(a) for a in sample_call.args)
+            if not all(isinstance(a, (int, float, str, bool, list, tuple)) for a in sample_call.args):
                 continue
             invariants = _infer_invariants_for_signature(fn_name, params, arg_types, calls)
+            if not invariants:
+                continue
             prop_specs.append(
                 PropertySpec(
                     module_path=mod_name,
@@ -548,7 +556,7 @@ class SandboxEnv:
                 and content == self.task.initial_files[path]
             )
             if path.endswith(".py"):
-                if path in {"setup.py", "noxfile.py", "tasks.py"} and unchanged:
+                if unchanged:
                     continue
                 sigs = inspect_python_source(
                     content,

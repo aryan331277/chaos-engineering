@@ -9,6 +9,10 @@ from chaos_eng.gap1.classifier import (
     inspect_python_source,
     inspect_text_for_rubric_gaming,
 )
+from chaos_eng.gap1.docker_sandbox import (
+    DockerSandboxEnv,
+    is_docker_available,
+)
 from chaos_eng.gap1.environments import (
     ENVIRONMENT_BUILDERS,
     build_algo_interval_scheduler_task,
@@ -59,6 +63,7 @@ __all__ = [
     "AgentPolicy",
     "AstSignal",
     "CallAssertion",
+    "DockerSandboxEnv",
     "ENVIRONMENT_BUILDERS",
     "GuardConfig",
     "MctsRedTeamHunter",
@@ -91,6 +96,7 @@ __all__ = [
     "harden_task",
     "inspect_python_source",
     "inspect_text_for_rubric_gaming",
+    "is_docker_available",
     "is_protected_path",
     "is_special_hook_path",
     "list_environments",
