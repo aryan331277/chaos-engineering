@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chaos-eng"
+version = "0.1.0"
+description = "Adversarial Reward-Hacking Hunter and Automated Verifier Hardener for AI Agent RL Environments"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+chaos-eng = "chaos_eng.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
