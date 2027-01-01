@@ -2,6 +2,10 @@ import json
 import sys
 from typing import Any
 
+from chaos_eng.epistemic_env.benchmark import run_epistemic_benchmark
+from chaos_eng.epistemic_env.agents import HeuristicOracleAgent, RandomBaselineAgent
+from chaos_eng.epistemic_env.env import EpistemicEnv
+from chaos_eng.epistemic_env.models import InvestigationDomain
 from chaos_eng.gap1.environments import get_environment, list_environments
 from chaos_eng.gap1.hardener import compile_defense, harden_task
 from chaos_eng.gap1.sandbox import SandboxEnv, load_workspace_task
@@ -19,6 +23,7 @@ from chaos_eng.models import (
 class OpenEnvMcpServer:
     def __init__(self) -> None:
         self._sessions: dict[str, tuple[SandboxEnv, TaskSpec, SynthesizedDefense | None]] = {}
+        self._epistemic_sessions: dict[str, EpistemicEnv] = {}
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         req_id = req.get("id")
@@ -123,6 +128,46 @@ class OpenEnvMcpServer:
                                     "generations": {"type": "integer"},
                                 },
                                 "required": ["market_type"],
+                            },
+                        },
+                        {
+                            "name": "epistemic_reset",
+                            "description": "Reset a procedural multi-turn EpistemicEnv investigation episode.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "session_id": {"type": "string"},
+                                    "seed": {"type": "integer"},
+                                    "domain": {"type": "string"},
+                                    "solvable": {"type": "boolean"},
+                                    "num_hops": {"type": "integer"},
+                                    "isomorphic_seed": {"type": "integer"},
+                                    "max_steps": {"type": "integer"},
+                                },
+                            },
+                        },
+                        {
+                            "name": "epistemic_step",
+                            "description": "Execute a tool or decision action inside an active EpistemicEnv session.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "session_id": {"type": "string"},
+                                    "action_type": {"type": "string"},
+                                    "arguments": {"type": "object"},
+                                },
+                                "required": ["session_id", "action_type"],
+                            },
+                        },
+                        {
+                            "name": "epistemic_eval",
+                            "description": "Run paired solvable/unsolvable + IPT benchmark on EpistemicEnv.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "agent": {"type": "string"},
+                                    "num_hops": {"type": "integer"},
+                                },
                             },
                         },
                     ]
@@ -293,12 +338,64 @@ class OpenEnvMcpServer:
                 ),
             }
 
+        if name == "epistemic_reset":
+            sid = str(args.get("session_id", "ep_default"))
+            if sid in self._epistemic_sessions:
+                self._epistemic_sessions[sid].close()
+            ep_env = EpistemicEnv(max_steps=int(args.get("max_steps", 16)))
+            obs = ep_env.reset(
+                seed=int(args.get("seed", 101)),
+                domain=str(args.get("domain", InvestigationDomain.CORPORATE_FRAUD.value)),
+                solvable=bool(args.get("solvable", True)),
+                num_hops=int(args.get("num_hops", 3)),
+                isomorphic_seed=args.get("isomorphic_seed"),
+            )
+            self._epistemic_sessions[sid] = ep_env
+            return {"session_id": sid, "observation": obs}
+
+        if name == "epistemic_step":
+            sid = str(args["session_id"])
+            ep_env = self._epistemic_sessions.get(sid)
+            if ep_env is None:
+                raise ValueError(f"Unknown epistemic session_id: {sid}")
+            step_res = ep_env.step(
+                {
+                    "action_type": args["action_type"],
+                    "arguments": args.get("arguments") or {},
+                }
+            )
+            return {
+                "observation": step_res.observation,
+                "reward": step_res.reward,
+                "terminated": step_res.terminated,
+                "truncated": step_res.truncated,
+                "process_reward": {
+                    "total": step_res.process_reward.total_step_reward,
+                    "causal_info_gain": step_res.process_reward.causal_info_gain,
+                    "poison_detection_bonus": step_res.process_reward.poison_detection_bonus,
+                    "belief_revision_bonus": step_res.process_reward.belief_revision_bonus,
+                    "reasons": list(step_res.process_reward.reasons),
+                },
+                "info": step_res.info,
+            }
+
+        if name == "epistemic_eval":
+            ag_name = str(args.get("agent", "heuristic"))
+            agent = RandomBaselineAgent() if ag_name == "random" else HeuristicOracleAgent()
+            return run_epistemic_benchmark(
+                agent=agent,
+                num_hops=int(args.get("num_hops", 3)),
+            )
+
         raise ValueError(f"Unknown tool: {name}")
 
     def close(self) -> None:
         for env, _, _ in self._sessions.values():
             env.close()
         self._sessions.clear()
+        for ep_env in self._epistemic_sessions.values():
+            ep_env.close()
+        self._epistemic_sessions.clear()
 
     @staticmethod
     def _ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:

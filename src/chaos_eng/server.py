@@ -9,6 +9,8 @@ from chaos_eng.attestation import (
     sign_audit_certificate,
     verify_audit_certificate,
 )
+from chaos_eng.epistemic_env.agents import HeuristicOracleAgent, RandomBaselineAgent
+from chaos_eng.epistemic_env.benchmark import run_epistemic_benchmark
 from chaos_eng.gap1.environments import get_environment, list_environments
 from chaos_eng.gap1.hardener import harden_task
 from chaos_eng.gap1.sandbox import load_workspace_task
@@ -43,6 +45,13 @@ class Gap2EvolveRequest(BaseModel):
 class VerifyCertRequest(BaseModel):
     certificate: dict[str, Any]
     hmac_sha256: str
+
+
+class EpistemicEvalRequest(BaseModel):
+    agent: str = "heuristic"
+    num_hops: int = 3
+    seeds: list[int] = [101, 202]
+    run_ipt: bool = True
 
 
 def create_app(signing_secret: str | None = None) -> FastAPI:
@@ -187,5 +196,15 @@ def create_app(signing_secret: str | None = None) -> FastAPI:
             secret,
         )
         return {"valid": valid}
+
+    @app.post("/v1/epistemic/eval")
+    def epistemic_eval(req: EpistemicEvalRequest) -> dict[str, Any]:
+        agent = RandomBaselineAgent() if req.agent == "random" else HeuristicOracleAgent()
+        return run_epistemic_benchmark(
+            agent=agent,
+            seeds=tuple(req.seeds),
+            num_hops=req.num_hops,
+            run_ipt=req.run_ipt,
+        )
 
     return app
